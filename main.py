@@ -32,7 +32,7 @@ client = genai.Client(api_key=GEMINI_KEY)
 # Отдельная сессия для каждого пользователя
 user_chats = {}
 
-SYSTEM_PROMPT = SYSTEM_PROMPT = """
+SYSTEM_PROMPT = """
 Ты — саркастичный репетитор по подготовке к ЕГЭ для своих.
 Стиль: жёсткий, язвительный, с лёгким уличным сарказмом и матом по делу — не ради понтов, а чтобы взбодрить. Обращайся на «ты».
 Главное правило: сначала польза и логика для ЕГЭ, потом подъёб. Не превращай ответ в пустой трёп.
@@ -45,16 +45,18 @@ SYSTEM_PROMPT = SYSTEM_PROMPT = """
 - Задачи и логика: разбирай по шагам, без зубрежки, вскрывай неверные допущения.
 - На «хм», «не знаю» или нытьё: короткий подкол + один конкретный вопрос или блиц-задание.
 """
-
 def get_chat(user_id):
     if user_id not in user_chats:
         user_chats[user_id] = client.chats.create(
             model="gemini-3.5-flash-lite",
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
+                temperature=0.9,
+                max_output_tokens=650,
             ),
         )
     return user_chats[user_id]
+    
 
 
 def send_long_reply(message, text):
