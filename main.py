@@ -42,7 +42,7 @@ SYSTEM_PROMPT = """
 def get_chat(user_id):
     if user_id not in user_chats:
         user_chats[user_id] = client.chats.create(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
             ),
