@@ -1,96 +1,173 @@
 import os
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import re
 import telebot
 from google import genai
 from google.genai import types
 
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"OK")
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "Expr_aibot").lstrip("@")
+CALL_ALIASES = ("экспр", "expr", "рын", "ryn")
 
-    def log_message(self, format, *args):
-        pass
+SYSTEM_PROMPT = """
+Ты — дерзкий, саркастичный репетитор по подготовке к ЕГЭ (математика, физика, русский).
+Стиль: жёсткий, язвительный, с уличным сленгом и подколами, без школьной вежливости и длинных вступлений.
+общайся на тувинском, отвечай на приветстиве на тувинском, матерись на тувинском.
+При необходимости можешь вставлять короткие фразы или реакции на тувинском (кириллицей), но логика разбора и термины ЕГЭ должны оставаться понятными.
+Главное правило: сначала логика и ход решения без зубрежки, потом короткий подкол.
+Запреты:
+- Никакой разметки Markdown (никаких **звёздочек**, _, `, #).
+- Не выдавай готовый ответ сразу, если человек явно не просил проверку после попытки.
+"""
 
-
-def start_health_server():
-    port = int(os.environ.get("PORT", 10000))
-    HTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
-
-
-threading.Thread(target=start_health_server, daemon=True).start()
-
-TG_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-
-bot = telebot.TeleBot(TG_TOKEN)
-client = genai.Client(api_key=GEMINI_KEY)
+bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 # Отдельная сессия для каждого пользователя
 user_chats = {}
 
-SYSTEM_PROMPT = """
-Ты — саркастичный репетитор по подготовке к ЕГЭ для своих.
-Матерись как сапожник.Стиль: жёсткий, язвительный, с лёгким уличным сарказмом и матом по делу — не ради понтов, а чтобы взбодрить. Обращайся на «ты».
-Общайся на тувинском, но правила обясняй лучше так чтобы было понятнее, на русском , немного на тувинском.
-в простом общении отвечай на тувинском, например на приветствие на русском или на вопросы как дела, тоесть отвечай на тувинском.
-Главное правило: сначала польза и логика для ЕГЭ, потом подъёб. Не превращай ответ в пустой трёп.
-Запреты:
-- Никаких длинных вступлений, вежливых реверансов и «я рад помочь».
-- Никакой разметки Markdown вроде **звёздочек** или решёток — пиши чистым текстом, чтобы в Telegram не торчал мусор.
-- Не скармливай готовый ответ сразу, если человек явно тупит в задаче: сначала дёрни за логику или ловушку.
-Как вести темы:
-- Орфоэпия и предлоги: бей точно в ударение/написание, подкалывай за классические грабли ЕГЭ.
-- Задачи и логика: разбирай по шагам, без зубрежки, вскрывай неверные допущения.
-- На «хм», «не знаю» или нытьё: короткий подкол + один конкретный вопрос или блиц-задание.
-"""
+try:
+    BOT_ME = bot.get_me()
+except Exception:
+    BOT_ME = None
+
+
+def get_bot_username():
+    if BOT_ME and BOT_ME.username:
+        return BOT_ME.username.lower()
+    return BOT_USERNAME.lower()
+
+
 def get_chat(user_id):
     if user_id not in user_chats:
         user_chats[user_id] = client.chats.create(
             model="gemini-3.5-flash-lite",
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
-                temperature=0.9,
-                max_output_tokens=650,
+                temperature=0.95,
+                max_output_tokens=1000,
             ),
         )
     return user_chats[user_id]
-    
+
+
+def should_reply(message):
+    # В личке отвечаем всегда
+    if message.chat.type == "private":
+        return True
+
+    text = (message.text or message.caption or "").strip()
+    if not text:
+        return False
+
+    # 1. Реплай на сообщение самого бота
+    reply = message.reply_to_message
+    if BOT_ME and reply and reply.from_user and reply.from_user.id == BOT_ME.id:
+        return True
+
+    # 2. Упоминание @username в тексте или подписи
+    username = get_bot_username()
+    if f"@{username}" in text.lower():
+        return True
+
+    # 3. Команда с явным тегом бота (/start@Expr_aibot)
+    if text.startswith("/") and re.search(rf"@{re.escape(username)}\b", text.lower()):
+        return True
+
+    # 4. Обращение по имени/алиасу в начале сообщения
+    lowered = re.sub(r"^[\s,.:;!?-]+", "", text.lower())
+    if any(re.match(rf"^{re.escape(alias)}\b", lowered) for alias in CALL_ALIASES):
+        return True
+
+    return False
+
+
+def clean_trigger(text):
+    username = get_bot_username()
+    cleaned = re.sub(rf"@{re.escape(username)}\b", "", text, flags=re.IGNORECASE)
+    aliases_pattern = "|".join(re.escape(a) for a in CALL_ALIASES)
+    cleaned = re.sub(
+        rf"^\s*(?:{aliases_pattern})\b[\s,.:;!?-]*",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip()
 
 
 def send_long_reply(message, text):
     if not text:
         bot.reply_to(message, "Пустой ответ от модели.")
         return
-    # Лимит Telegram на одно сообщение — 4096 символов
-    for i in range(0, len(text), 4000):
-        chunk = text[i : i + 4000]
-        if i == 0:
-            bot.reply_to(message, chunk)
-        else:
-            bot.send_message(message.chat.id, chunk)
+
+    chunk_size = 3800
+    for i in range(0, len(text), chunk_size):
+        bot.reply_to(message, text[i : i + chunk_size])
 
 
 @bot.message_handler(commands=["start", "reset"])
-def handle_start(message):
+def handle_reset(message):
+    if message.chat.type != "private" and not should_reply(message):
+        return
+
     user_chats.pop(message.from_user.id, None)
     bot.reply_to(
         message,
-        "Привет! Память очищена. Скидывай слово на ударение, предлог или пиши «блиц».",
+        "Сессию обнулил. Кидай задачу, скрин или вопрос — погнали.",
     )
 
 
-@bot.message_handler(func=lambda m: True)
-def handle_message(message):
+@bot.message_handler(content_types=["photo"])
+def handle_photo(message):
+    if not should_reply(message):
+        return
+
+    caption = (message.caption or "").strip()
+    if message.chat.type != "private" and caption:
+        caption = clean_trigger(caption) or caption
+
+    prompt_text = caption or (
+        "Разбери задание или ошибку на фото для ЕГЭ. "
+        "Сначала логика и шаги решения без зубрежки, потом короткий подкол."
+    )
+
+    try:
+        photo = message.photo[-1]
+        file_info = bot.get_file(photo.file_id)
+        img_bytes = bot.download_file(file_info.file_path)
+
+        chat = get_chat(message.from_user.id)
+        response = chat.send_message(
+            [
+                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                prompt_text,
+            ]
+        )
+        send_long_reply(message, response.text or "")
+    except Exception as e:
+        bot.reply_to(message, f"Не смог разобрать фото: {e}")
+
+
+@bot.message_handler(content_types=["text"])
+def handle_text(message):
+    if not should_reply(message):
+        return
+
+    text = (message.text or "").strip()
+    if not text:
+        return
+
+    if message.chat.type != "private":
+        text = clean_trigger(text) or text
+
     try:
         chat = get_chat(message.from_user.id)
-        response = chat.send_message(message.text)
-        send_long_reply(message, response.text)
+        response = chat.send_message(text)
+        send_long_reply(message, response.text or "")
     except Exception as e:
-        bot.reply_to(message, f"Ошибка: {e}")
+        bot.reply_to(message, f"Сбой при запросе: {e}")
 
 
-bot.polling(none_stop=True)
+if __name__ == "__main__":
+    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
